@@ -1,0 +1,128 @@
+name: Build Trimmed Geodata
+
+on:
+  schedule:
+    - cron: "0 3 * * 0" # Runs every Sunday at 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ">=1.22"
+          cache: false
+
+      # ----------------------------------------------------
+      # 1. BUILD TRIMMED GEOSITE
+      # ----------------------------------------------------
+      - name: Checkout & Build Geosite
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          git clone --depth 1 https://github.com/v2fly/domain-list-community.git geosite-src
+          (
+            cd geosite-src
+            mkdir -p custom-data
+            declare -A visited=()
+
+            copy_list() {
+              local name="$1"
+
+              if [[ -n "${visited[$name]:-}" ]]; then
+                return 0
+              fi
+              visited["$name"]=1
+
+              if [[ ! -f "data/$name" ]]; then
+                echo "::error::Missing GeoSite dependency: $name"
+                return 1
+              fi
+
+              cp "data/$name" "custom-data/$name"
+
+              local subcat
+              while IFS= read -r subcat; do
+                [[ -n "$subcat" ]] || continue
+                copy_list "$subcat"
+              done < <(
+                sed 's/#.*//' "data/$name" |
+                  grep -oE 'include:[a-zA-Z0-9_-]+' |
+                  cut -d: -f2 || true
+              )
+            }
+
+            CATEGORIES=("youtube" "discord" "category-ru" "private" "telegram")
+            for cat in "${CATEGORIES[@]}"; do
+              copy_list "$cat"
+            done
+
+            rm -rf data
+            mv custom-data data
+
+            go run ./ --outputdir=../dist/
+            mv ../dist/dlc.dat ../dist/geosite.dat
+          )
+
+      # ----------------------------------------------------
+      # 2. BUILD TRIMMED GEOIP (ru, private, telegram; IPv4)
+      # ----------------------------------------------------
+      - name: Checkout & Build GeoIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/v2fly/geoip.git geoip-src
+          (
+            cd geoip-src
+            cat << 'EOF' > trim-config.json
+          {
+            "input": [
+              {
+                "type": "v2rayGeoIPDat",
+                "action": "add",
+                "args": {
+                  "uri": "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat",
+                  "wantedList": ["ru", "private", "telegram"],
+                  "onlyIPType": "ipv4"
+                }
+              }
+            ],
+            "output": [
+              {
+                "type": "v2rayGeoIPDat",
+                "action": "output",
+                "args": {
+                  "outputDir": "../dist",
+                  "outputName": "geoip.dat",
+                  "wantedList": ["ru", "private", "telegram"],
+                  "onlyIPType": "ipv4"
+                }
+              }
+            ]
+          }
+          EOF
+            go run ./ -c trim-config.json
+          )
+          ls -lh dist/
+
+      # ----------------------------------------------------
+      # 3. PUBLISH TRIMMED ASSETS TO RELEASES
+      # ----------------------------------------------------
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        if: success()
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          tag_name: latest
+          make_latest: true
+          files: |
+            dist/geosite.dat
+            dist/geoip.dat
