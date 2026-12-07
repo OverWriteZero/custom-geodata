@@ -2,11 +2,15 @@ name: Build Trimmed Geodata
 
 on:
   schedule:
-    - cron: "0 3 * * 0" # Runs every Sunday at 03:00 UTC
+    - cron: "0 3 * * 0" # Every Sunday at 03:00 UTC
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: build-geodata
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -29,8 +33,33 @@ jobs:
           mkdir -p dist
 
           git clone --depth 1 https://github.com/v2fly/domain-list-community.git geosite-src
+
+          # Fetch Russian inside-only & mobile whitelist sources
+          curl -fsSL --retry 3 --connect-timeout 15 -m 60 \
+            https://raw.githubusercontent.com/runetfreedom/russia-domains-list/main/ru-available-only-inside \
+            -o ru-available-only-inside.raw
+
+          curl -fsSL --retry 3 --connect-timeout 15 -m 60 \
+            https://raw.githubusercontent.com/hxehex/russia-mobile-internet-whitelist/main/whitelist.txt \
+            -o mobile-whitelist.raw
+
+          test -s ru-available-only-inside.raw
+          test -s mobile-whitelist.raw
+
           (
             cd geosite-src
+
+            # Build custom 'ru-inside' category inside data/ so include: resolution works natively
+            {
+              echo "include:category-gov-ru"
+              tr -d '\r' < ../ru-available-only-inside.raw
+              tr -d '\r' < ../mobile-whitelist.raw |
+                sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//' |
+                tr '[:upper:]' '[:lower:]' |
+                sed 's/^\*\.//; s/^\.//' |
+                grep -E '^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$' || true
+            } | awk 'NF && !seen[$0]++' > data/ru-inside
+
             mkdir -p custom-data
             declare -A visited=()
 
@@ -55,12 +84,30 @@ jobs:
                 copy_list "$subcat"
               done < <(
                 sed 's/#.*//' "data/$name" |
-                  grep -oE 'include:[a-zA-Z0-9_-]+' |
+                  grep -oE 'include:[a-zA-Z0-9_!-]+' |
                   cut -d: -f2 || true
               )
             }
 
-            CATEGORIES=("youtube" "discord" "category-ru" "private" "google-deepmind" "openai" "steam" "epicgames" "blizzard" "telegram" "twitch" "kick")
+            CATEGORIES=(
+              "youtube"
+              "discord"
+              "category-ru"
+              "category-gov-ru"
+              "category-ip-geo-detect"
+              "ru-inside"
+              "private"
+              "google-deepmind"
+              "openai"
+              "anthropic"
+              "steam"
+              "epicgames"
+              "blizzard"
+              "telegram"
+              "twitch"
+              "kick"
+            )
+
             for cat in "${CATEGORIES[@]}"; do
               copy_list "$cat"
             done
@@ -82,6 +129,14 @@ jobs:
           git clone --depth 1 https://github.com/v2fly/geoip.git geoip-src
           (
             cd geoip-src
+
+            curl -fsSL --retry 3 --connect-timeout 15 -m 60 \
+              https://core.telegram.org/resources/cidr.txt -o telegram.txt || \
+              curl -fsSL --retry 3 --connect-timeout 15 -m 60 \
+                https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/telegram.txt -o telegram.txt
+
+            test -s telegram.txt
+
             cat << 'EOF' > trim-config.json
           {
             "input": [
@@ -90,7 +145,16 @@ jobs:
                 "action": "add",
                 "args": {
                   "uri": "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat",
-                  "wantedList": ["ru", "private", "telegram"],
+                  "wantedList": ["ru", "private"],
+                  "onlyIPType": "ipv4"
+                }
+              },
+              {
+                "type": "text",
+                "action": "add",
+                "args": {
+                  "name": "telegram",
+                  "uri": "./telegram.txt",
                   "onlyIPType": "ipv4"
                 }
               }
@@ -105,16 +169,100 @@ jobs:
                   "wantedList": ["ru", "private", "telegram"],
                   "onlyIPType": "ipv4"
                 }
+              },
+              {
+                "type": "text",
+                "action": "output",
+                "args": {
+                  "outputDir": "./verify-text",
+                  "wantedList": ["ru", "private", "telegram"],
+                  "onlyIPType": "ipv4"
+                }
               }
             ]
           }
           EOF
+
             go run ./ -c trim-config.json
+
+            for cat in ru private telegram; do
+              test -s "./verify-text/${cat}.txt" || {
+                echo "::error::Missing or empty GeoIP category: ${cat}"
+                exit 1
+              }
+            done
+          )
+
+      # ----------------------------------------------------
+      # 3. VERIFY WITH REAL XRAY-CORE & GENERATE CHECKSUMS
+      # ----------------------------------------------------
+      - name: Verify Geodata with Xray
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p xray-bin
+          curl -fsSL --retry 3 --connect-timeout 15 -m 120 \
+            https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip \
+            -o xray.zip
+          unzip -q xray.zip -d xray-bin
+
+          cat << 'EOF' > test-config.json
+          {
+            "inbounds": [
+              { "listen": "127.0.0.1", "port": 1080, "protocol": "socks" }
+            ],
+            "outbounds": [
+              { "tag": "direct", "protocol": "freedom" }
+            ],
+            "routing": {
+              "rules": [
+                {
+                  "type": "field",
+                  "domain": [
+                    "geosite:youtube",
+                    "geosite:discord",
+                    "geosite:category-ru",
+                    "geosite:category-gov-ru",
+                    "geosite:category-ip-geo-detect",
+                    "geosite:ru-inside",
+                    "geosite:private",
+                    "geosite:google-deepmind",
+                    "geosite:openai",
+                    "geosite:anthropic",
+                    "geosite:steam",
+                    "geosite:epicgames",
+                    "geosite:blizzard",
+                    "geosite:telegram",
+                    "geosite:twitch",
+                    "geosite:kick"
+                  ],
+                  "outboundTag": "direct"
+                },
+                {
+                  "type": "field",
+                  "ip": [
+                    "geoip:ru",
+                    "geoip:private",
+                    "geoip:telegram"
+                  ],
+                  "outboundTag": "direct"
+                }
+              ]
+            }
+          }
+          EOF
+
+          XRAY_LOCATION_ASSET="$PWD/dist" ./xray-bin/xray run -test -c test-config.json
+
+          (
+            cd dist
+            sha256sum geosite.dat > geosite.dat.sha256
+            sha256sum geoip.dat > geoip.dat.sha256
           )
           ls -lh dist/
 
       # ----------------------------------------------------
-      # 3. PUBLISH TRIMMED ASSETS TO RELEASES
+      # 4. PUBLISH TRIMMED ASSETS TO RELEASES
       # ----------------------------------------------------
       - name: Publish Release
         uses: softprops/action-gh-release@v2
@@ -125,4 +273,6 @@ jobs:
           make_latest: true
           files: |
             dist/geosite.dat
+            dist/geosite.dat.sha256
             dist/geoip.dat
+            dist/geoip.dat.sha256
